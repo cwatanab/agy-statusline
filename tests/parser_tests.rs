@@ -280,3 +280,24 @@ fn truncated_array_and_object_no_hang() {
     let _ = parse_input(r#"{"vim": {"mode":"#);
     let _ = parse_input(r#"{"context_window": {"total_tokens": "#);
 }
+
+#[test]
+fn unicode_escape_and_ansi_sanitization() {
+    let payload = r#"{"agent_state":"working","terminal_width":160,"model":{"display_name":"\u001b[31mEvil\u001b[0m\tModel\r\n"},"vcs":{"branch":"\u001b[1;32mfeat/clean\u001b[0m","dirty":true},"cwd":"/tmp/\u001b[33msafe-dir\u001b[0m","version":"1.2.3","cost":{"total_usd":1.23,"estimated":true}}"#;
+    let input = parse_input(payload);
+    assert_eq!(input.agent_state, "working");
+    assert_eq!(input.model_display_name, "EvilModel");
+    assert_eq!(input.vcs_branch, "feat/clean");
+    assert!(input.vcs_dirty);
+    assert_eq!(input.working_dir, "/tmp/safe-dir");
+    assert_eq!(input.version, "1.2.3");
+    assert_eq!(input.cost_total, "1.23");
+    assert!(input.cost_estimated);
+}
+
+#[test]
+fn unicode_surrogate_pair_unescape() {
+    let payload = r#"{"model":{"display_name":"Rocket \uD83D\uDE80 \u0041"}}"#;
+    let input = parse_input(payload);
+    assert_eq!(input.model_display_name, "Rocket 🚀 A");
+}

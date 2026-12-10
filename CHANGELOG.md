@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-10
+
+### Added & Upstream Sync
+- **アップストリーム v0.3.5 同期（ANSI/制御文字サニタイズ & キャッシュ堅牢化）**:
+  - JSON パーサーに `\uXXXX`（サロゲートペア対応）アンエスケープおよび ANSI CSI シーケンス・制御文字サニタイズ（`sanitize_str`）を統合。制御文字非含有時はゼロアロケーション高速パス（`Cow::Borrowed`）を維持しつつ、Git ブランチフォールバックにも同サニタイズを適用。
+  - クォータリセット残り時間のライブカウントダウンキャッシュ（`tick_countdown`）を導入。`STATUSLINE_CACHE_DIR` 環境変数、UID 別の `gemini` / `3p` プール分離（`agy_quota_{pool}_{5h|wk}_reset_{uid}`）、一時ファイル経由のアトミック書込、破損キャッシュ・負経過時間の自己修復、および非シンボリックリンク通常ファイル検証（FIFO ハング防止）を実装。
+  - ホスト情報取得で `/proc/sys/kernel/hostname` の直接読み込みと、Tailscale インターフェース存在時の 60 秒キャッシュ付き IPv4 取得（`agy_ts_ip_{uid}`）に対応。
+- **パフォーマンス最適化**:
+  - `/proc/meminfo`・`/proc/loadavg` のスタックバッファ読込＆早期打ち切り、および `is_3p_model` のゼロアロケーション化を実装。
+- **バージョン表記・凡例の更新**:
+  - CLI バージョンフラグ（`-v`, `--version`）および凡例（`--legend`）を `v0.3.5` に更新。
+
 ## [0.3.4] - 2026-11-19
 
 ### Added & Upstream Sync
@@ -106,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 画面幅によるナロー/ワイドの分岐およびモデル名切り詰め処理を完全に廃止し、常にすべての詳細情報を左詰めで一列に表示するレイアウトに統一。
 - 各表示要素（モデル名、VCS等）の装飾カラーコードを削除し、デフォルトテキスト色に統一。
 
+[0.3.5]: https://github.com/cwatanab/agy-statusline/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/cwatanab/agy-statusline/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/cwatanab/agy-statusline/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/cwatanab/agy-statusline/compare/v0.2.6...v0.3.2
 [0.2.3]: https://github.com/cwatanab/agy-statusline/compare/v0.2.2...v0.2.3

@@ -1,5 +1,6 @@
 // ─── Formatting Helpers ───────────────────────────────────────────────────
 
+use std::borrow::Cow;
 use std::env;
 use std::fmt::Write;
 
@@ -283,4 +284,55 @@ pub fn visible_len(s: &str) -> usize {
         }
     }
     len
+}
+
+/// Strip ANSI CSI sequences (`\x1b\[[0-9;]*[a-zA-Z]`) and ASCII control characters
+/// (`0x00..=0x1F`, `0x7F`). Zero-allocation fast path when no control bytes are present.
+#[inline]
+pub fn sanitize_str<'a>(s: &'a str) -> Cow<'a, str> {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b < 0x20 || b == 0x7F) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    sanitize_into(s, &mut out);
+    Cow::Owned(out)
+}
+
+pub fn sanitize_into(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut last_copy = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == 0x1B && i + 1 < len && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                j += 1;
+            }
+            if j < len && bytes[j].is_ascii_alphabetic() {
+                if last_copy < i {
+                    out.push_str(&s[last_copy..i]);
+                }
+                i = j + 1;
+                last_copy = i;
+                continue;
+            }
+        }
+        if b < 0x20 || b == 0x7F {
+            if last_copy < i {
+                out.push_str(&s[last_copy..i]);
+            }
+            i += 1;
+            last_copy = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    if last_copy < len {
+        out.push_str(&s[last_copy..len]);
+    }
 }

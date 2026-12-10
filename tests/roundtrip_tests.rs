@@ -19,14 +19,20 @@ fn strip_ansi(s: &str) -> String {
 }
 
 fn run_statusline(json: &str, args: &[&str]) -> Option<String> {
+    run_statusline_with_env(json, args, &[])
+}
+
+fn run_statusline_with_env(json: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<String> {
     let path = env!("CARGO_BIN_EXE_statusline");
-    let mut child = Command::new(path)
-        .args(args)
+    let mut cmd = Command::new(path);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
     if let Some(stdin) = child.stdin.as_mut() {
         let _ = stdin.write_all(json.as_bytes());
     }
@@ -316,9 +322,10 @@ fn multi_turn_context_token_harmony() {
 }
 
 #[test]
-fn version_flag_reports_v0_3_4() {
+fn version_flag_reports_v0_3_5() {
     let out = run_statusline("{}", &["--version"]).unwrap();
-    assert!(out.contains("0.3.4"), "Version output reports 0.3.4: {}", out);
+    assert!(out.contains("0.3.5"), "Version output reports 0.3.5: {}", out);
+    assert!(!out.contains("0.3.4"), "Version output does not contain stale 0.3.4");
     assert!(!out.contains("0.3.3"), "Version output does not contain stale 0.3.3");
     assert!(!out.contains("0.3.2"), "Version output does not contain stale 0.3.2");
     assert!(!out.contains("0.3.1"), "Version output does not contain stale 0.3.1");
@@ -542,13 +549,136 @@ fn session_cost_telemetry() {
 }
 
 #[test]
-fn legend_reports_v0_3_4() {
+fn legend_reports_v0_3_5() {
     let out = strip_ansi(&run_statusline("{}", &["--legend"]).unwrap());
-    assert!(out.contains("0.3.4"), "Legend reports 0.3.4");
+    assert!(out.contains("0.3.5"), "Legend reports 0.3.5");
     assert!(out.contains("State: UNKNOWN"), "Legend includes unknown state");
     assert!(out.contains("Session Cost"), "Legend includes Session Cost");
     assert!(out.contains("Host Diagnostics"), "Legend includes Host Diagnostics");
     assert!(out.contains("CLI Version"), "Legend includes CLI Version");
+}
+
+#[test]
+fn ansi_and_embedded_newline_sanitization() {
+    let payload = r#"{"agent_state":"working","terminal_width":160,"model":{"display_name":"\u001b[31mEvil\u001b[0m\tModel\r\n"},"vcs":{"branch":"\u001b[1;32mfeat/clean\u001b[0m","dirty":true},"cwd":"/tmp/\u001b[33msafe-dir\u001b[0m","version":"1.2.3","cost":{"total_usd":1.23,"estimated":true}}"#;
+    let out = run_statusline(payload, &["--classic"]).unwrap();
+    let plain = strip_ansi(&out);
+    assert!(plain.contains("EvilModel"), "Expected sanitized model in: {plain}");
+    assert!(plain.contains("feat/clean*"), "Expected sanitized branch in: {plain}");
+    assert!(plain.contains("/tmp/safe-dir"), "Expected sanitized cwd in: {plain}");
+    assert!(plain.contains("v1.2.3"), "Expected version preserved in: {plain}");
+    assert!(plain.contains("cost ~$1.23"), "Expected cost preserved in: {plain}");
+}
+
+#[test]
+fn quota_cache_resilience_isolation_and_atomicity() {
+    use std::fs;
+    use std::thread;
+
+    let base = std::env::temp_dir().join(format!("agy_quota_cache_rt_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let cache_dir_str = base.to_string_lossy().to_string();
+    let uid = statusline::sys::cache_uid();
+
+    let gemini_wk = base.join(format!("agy_quota_gemini_wk_reset_{uid}"));
+    let gemini_5h = base.join(format!("agy_quota_gemini_5h_reset_{uid}"));
+    let tp_wk = base.join(format!("agy_quota_3p_wk_reset_{uid}"));
+
+    let gemini_payload = r#"{"agent_state":"idle","terminal_width":160,"model":{"id":"gemini-2.0-flash"},"quota":{"gemini-5h":{"remaining_fraction":0.85,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.60,"reset_in_seconds":86400},"3p-5h":{"remaining_fraction":0.25,"reset_in_seconds":1800},"3p-weekly":{"remaining_fraction":0.40,"reset_in_seconds":172800}}}"#;
+    let claude_payload = r#"{"agent_state":"idle","terminal_width":160,"model":{"id":"claude-3-7-sonnet"},"quota":{"gemini-5h":{"remaining_fraction":0.85,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.60,"reset_in_seconds":86400},"3p-5h":{"remaining_fraction":0.25,"reset_in_seconds":1800},"3p-weekly":{"remaining_fraction":0.40,"reset_in_seconds":172800}}}"#;
+
+    // Corrupted multi-line and non-numeric caches self-heal cleanly
+    fs::write(&gemini_wk, "5913:1796302618\n8\n").unwrap();
+    fs::write(&gemini_5h, "not-a-number\n").unwrap();
+    let out = strip_ansi(
+        &run_statusline_with_env(gemini_payload, &["--classic"], &[("STATUSLINE_CACHE_DIR", &cache_dir_str)]).unwrap(),
+    );
+    assert!(out.contains("85%"), "Corrupted cache still renders Gemini quota: {out}");
+    let healed = fs::read_to_string(&gemini_wk).unwrap();
+    assert!(healed.starts_with("86400:"), "Corrupted weekly cache should self-heal: {healed}");
+
+    // Leading-zero and future-timestamp values self-heal cleanly
+    fs::write(&gemini_5h, "0009:0008\n").unwrap();
+    fs::write(&gemini_wk, "5913:9999999999\n").unwrap();
+    let out2 = strip_ansi(
+        &run_statusline_with_env(gemini_payload, &["--classic"], &[("STATUSLINE_CACHE_DIR", &cache_dir_str)]).unwrap(),
+    );
+    assert!(out2.contains("85%"), "Leading-zero/future cache handled safely: {out2}");
+    let healed2 = fs::read_to_string(&gemini_wk).unwrap();
+    assert!(healed2.starts_with("86400:"), "Future-timestamp cache should self-heal: {healed2}");
+
+    // Pool isolation between gemini and 3p
+    let _ = fs::remove_file(&gemini_wk);
+    let _ = fs::remove_file(&tp_wk);
+    run_statusline_with_env(gemini_payload, &["--classic"], &[("STATUSLINE_CACHE_DIR", &cache_dir_str)]).unwrap();
+    run_statusline_with_env(claude_payload, &["--classic"], &[("STATUSLINE_CACHE_DIR", &cache_dir_str)]).unwrap();
+    let g_cached = fs::read_to_string(&gemini_wk).unwrap();
+    let t_cached = fs::read_to_string(&tp_wk).unwrap();
+    assert!(g_cached.starts_with("86400:"), "Expected gemini weekly cache: {g_cached}");
+    assert!(t_cached.starts_with("172800:"), "Expected 3p weekly cache: {t_cached}");
+
+    // Concurrent atomic updates leave valid content and zero leftover temp files
+    let conc_dir = base.join("conc");
+    fs::create_dir_all(&conc_dir).unwrap();
+    let conc_str = conc_dir.to_string_lossy().to_string();
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let dir_clone = conc_str.clone();
+        handles.push(thread::spawn(move || {
+            let wk_val = if i % 2 == 0 { 5913 } else { 512345 };
+            let payload = format!(
+                r#"{{"agent_state":"idle","terminal_width":140,"model":{{"id":"gemini-2.0-flash"}},"quota":{{"gemini-weekly":{{"remaining_fraction":0.9,"reset_in_seconds":{wk_val}}}}}}}"#
+            );
+            run_statusline_with_env(&payload, &["--classic"], &[("STATUSLINE_CACHE_DIR", &dir_clone)]).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let conc_file = conc_dir.join(format!("agy_quota_gemini_wk_reset_{uid}"));
+    let conc_content = fs::read_to_string(&conc_file).unwrap();
+    assert!(
+        conc_content.starts_with("5913:") || conc_content.starts_with("512345:"),
+        "Concurrent cache content should be atomic: {conc_content}"
+    );
+    let tmp_leftovers = fs::read_dir(&conc_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .count();
+    assert_eq!(tmp_leftovers, 0, "No leftover temp files after concurrent updates");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn large_json_payload_performance() {
+    use std::time::Instant;
+
+    let mut payload = String::with_capacity(300_000);
+    payload.push_str(
+        r#"{"agent_state":"working","terminal_width":160,"vcs":{"branch":"main","dirty":true},"model":{"id":"gemini-2.0-flash","display_name":"Gemini 2.0 Flash"},"subagents":["#,
+    );
+    let chunk = "x ".repeat(200);
+    for i in 0..600 {
+        if i > 0 {
+            payload.push(',');
+        }
+        payload.push_str(&format!(r#"{{"id":"sub-{i}","name":"worker {i}","prompt":"{chunk}"}}"#));
+    }
+    payload.push_str("]}");
+
+    let start = Instant::now();
+    let out = run_statusline(&payload, &["--classic"]).unwrap();
+    let elapsed = start.elapsed();
+    let plain = strip_ansi(&out);
+    assert!(plain.contains("subagents 600"), "Expected subagents 600 in: {plain}");
+    assert!(
+        elapsed.as_millis() < 2000,
+        "Large ~270KB JSON payload took too long: {:?}",
+        elapsed
+    );
 }
 
 

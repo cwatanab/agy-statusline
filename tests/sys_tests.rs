@@ -98,3 +98,38 @@ fn test_power_supply_detection() {
     env::remove_var("STATUSLINE_POWER_SUPPLY_DIR");
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_tick_countdown_and_symlink_safety() {
+    let base = env::temp_dir().join(format!("agy_test_cache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    env::set_var("STATUSLINE_CACHE_DIR", &base);
+
+    let uid = sys::cache_uid();
+    let cache_file = base.join(format!("agy_quota_gemini_5h_reset_{uid}"));
+
+    // Initial write returns original value
+    assert_eq!(sys::tick_countdown(3600, "gemini", "5h"), 3600);
+    assert!(cache_file.is_file());
+
+    // Zero or negative value clears cache and returns -1
+    assert_eq!(sys::tick_countdown(0, "gemini", "5h"), -1);
+    assert!(!cache_file.exists());
+
+    // Symlink cache path is ignored on read and atomically replaced with a regular file
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target = base.join("outside_target");
+        fs::write(&target, "9999:9999999999\n").unwrap();
+        symlink(&target, &cache_file).unwrap();
+        assert_eq!(sys::tick_countdown(7200, "gemini", "5h"), 7200);
+        let meta = fs::symlink_metadata(&cache_file).unwrap();
+        assert!(meta.file_type().is_file(), "Symlink should be atomically replaced by regular file");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "9999:9999999999\n", "Symlink target must remain untouched");
+    }
+
+    env::remove_var("STATUSLINE_CACHE_DIR");
+    let _ = fs::remove_dir_all(&base);
+}

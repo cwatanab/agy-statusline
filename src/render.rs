@@ -8,9 +8,10 @@ use crate::icons::{
     BOLD, RESET,
 };
 use crate::parse::ParsedInput;
-use crate::sys::{get_host_info, get_power_info, get_sys_info, git_info};
+use crate::sys::{get_host_info, get_power_info, get_sys_info, git_info, tick_countdown};
 
 struct QuotaInfo {
+    pool: &'static str,
     five_hour_pct: f64,
     weekly_pct: f64,
     five_hour_reset: i64,
@@ -18,23 +19,36 @@ struct QuotaInfo {
 }
 
 #[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
 fn is_3p_model(model_id: &str) -> bool {
-    let model_lower = model_id.to_lowercase();
-    model_lower.contains("claude")
-        || model_lower.contains("gpt")
-        || model_lower.contains("anthropic")
-        || model_lower.contains("openai")
-        || model_lower.contains("o1")
-        || model_lower.contains("o3")
-        || model_lower.contains("3p")
+    contains_ignore_ascii_case(model_id, "claude")
+        || contains_ignore_ascii_case(model_id, "gpt")
+        || contains_ignore_ascii_case(model_id, "anthropic")
+        || contains_ignore_ascii_case(model_id, "openai")
+        || contains_ignore_ascii_case(model_id, "o1")
+        || contains_ignore_ascii_case(model_id, "o3")
+        || contains_ignore_ascii_case(model_id, "3p")
 }
 
 #[inline]
 fn resolve_quota(input: &ParsedInput) -> QuotaInfo {
     let is_3p = is_3p_model(input.model_id.as_ref());
-    let (five_hour_pct, weekly_pct, five_hour_reset, weekly_reset) = if is_3p {
+    let (pool, five_hour_pct, weekly_pct, five_hour_reset, weekly_reset) = if is_3p {
         if input.third_party_5h_pct >= 0.0 || input.third_party_weekly_pct >= 0.0 {
             (
+                "3p",
                 input.third_party_5h_pct,
                 input.third_party_weekly_pct,
                 input.third_party_5h_reset,
@@ -42,6 +56,7 @@ fn resolve_quota(input: &ParsedInput) -> QuotaInfo {
             )
         } else {
             (
+                "gemini",
                 input.gemini_5h_pct,
                 input.gemini_weekly_pct,
                 input.gemini_5h_reset,
@@ -50,6 +65,7 @@ fn resolve_quota(input: &ParsedInput) -> QuotaInfo {
         }
     } else if input.gemini_5h_pct >= 0.0 || input.gemini_weekly_pct >= 0.0 {
         (
+            "gemini",
             input.gemini_5h_pct,
             input.gemini_weekly_pct,
             input.gemini_5h_reset,
@@ -57,6 +73,7 @@ fn resolve_quota(input: &ParsedInput) -> QuotaInfo {
         )
     } else {
         (
+            "3p",
             input.third_party_5h_pct,
             input.third_party_weekly_pct,
             input.third_party_5h_reset,
@@ -65,6 +82,7 @@ fn resolve_quota(input: &ParsedInput) -> QuotaInfo {
     };
 
     QuotaInfo {
+        pool,
         five_hour_pct,
         weekly_pct,
         five_hour_reset,
@@ -597,13 +615,24 @@ pub fn render_line_with_filter(
     if filter.show_quota {
         let quota = resolve_quota(input);
         if quota.five_hour_pct >= 0.0 || quota.weekly_pct >= 0.0 {
+            let five_hour_reset = if quota.five_hour_reset > 0 {
+                tick_countdown(quota.five_hour_reset, quota.pool, "5h")
+            } else {
+                quota.five_hour_reset
+            };
+            let weekly_reset = if quota.weekly_reset > 0 {
+                tick_countdown(quota.weekly_reset, quota.pool, "wk")
+            } else {
+                quota.weekly_reset
+            };
+
             append_quota_bar(
                 &mut badge_bufs[badge_count],
                 quota.five_hour_pct,
                 "5H",
                 quota_bar_len,
                 "37",
-                quota.five_hour_reset,
+                five_hour_reset,
                 classic,
                 icons.reset,
             );
@@ -615,7 +644,7 @@ pub fn render_line_with_filter(
                 "7D",
                 quota_bar_len,
                 "135",
-                quota.weekly_reset,
+                weekly_reset,
                 classic,
                 icons.reset,
             );

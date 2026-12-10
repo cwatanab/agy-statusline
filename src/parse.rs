@@ -1,6 +1,7 @@
 // ─── Parsed Input ─────────────────────────────────────────────────────────
 
 use std::borrow::Cow;
+use crate::format::{sanitize_into, sanitize_str};
 
 #[derive(Debug, PartialEq)]
 pub struct ParsedInput<'a> {
@@ -92,32 +93,118 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
+#[inline]
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
 fn unescape_json(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                match next {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\x08'),
-                    'f' => out.push('\x0c'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut last_copy = 0;
+
+    while i < len {
+        if bytes[i] == b'\\' {
+            if last_copy < i {
+                out.push_str(&raw[last_copy..i]);
+            }
+            if i + 1 < len {
+                match bytes[i + 1] {
+                    b'"' => {
+                        out.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
                         out.push('\\');
-                        out.push(other);
+                        i += 2;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        i += 2;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        i += 2;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        i += 2;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        i += 2;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        i += 2;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 2;
+                    }
+                    b'u' => {
+                        if let Some(code) = parse_hex4(&bytes[i + 2..]) {
+                            i += 6;
+                            if (0xD800..=0xDBFF).contains(&code)
+                                && i + 6 <= len
+                                && bytes[i] == b'\\'
+                                && bytes[i + 1] == b'u'
+                            {
+                                if let Some(low) = parse_hex4(&bytes[i + 2..]) {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined = 0x10000
+                                            + (((code - 0xD800) as u32) << 10)
+                                            + ((low - 0xDC00) as u32);
+                                        if let Some(c) = char::from_u32(combined) {
+                                            out.push(c);
+                                        }
+                                        i += 6;
+                                        last_copy = i;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(c) = char::from_u32(code as u32) {
+                                out.push(c);
+                            }
+                        } else {
+                            out.push('\\');
+                            out.push('u');
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        out.push('\\');
+                        i += 1;
                     }
                 }
             } else {
                 out.push('\\');
+                i += 1;
             }
+            last_copy = i;
         } else {
-            out.push(c);
+            i += 1;
         }
+    }
+
+    if last_copy < len {
+        out.push_str(&raw[last_copy..len]);
     }
     out
 }
@@ -198,6 +285,59 @@ impl<'a> JsonParser<'a> {
             Cow::Borrowed(raw)
         } else {
             Cow::Owned(unescape_json(raw))
+        }
+    }
+
+    #[inline]
+    fn read_sanitized_string(&mut self) -> Cow<'a, str> {
+        self.skip_whitespace();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+            return Cow::Borrowed("");
+        }
+        self.advance();
+        let start = self.pos;
+        let mut has_escape = false;
+        let mut has_ctrl = false;
+
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                break;
+            }
+            if b == b'\\' {
+                has_escape = true;
+                self.pos += 1;
+            } else if b < 0x20 || b == 0x7F {
+                has_ctrl = true;
+            }
+            self.pos += 1;
+        }
+
+        let end = self.pos;
+        if self.pos < self.bytes.len() {
+            self.advance();
+        }
+
+        let raw = match std::str::from_utf8(&self.bytes[start..end]) {
+            Ok(s) => s,
+            Err(_) => return Cow::Borrowed(""),
+        };
+
+        if !has_escape {
+            if !has_ctrl {
+                Cow::Borrowed(raw)
+            } else {
+                sanitize_str(raw)
+            }
+        } else {
+            let unescaped = unescape_json(raw);
+            if unescaped.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7F) {
+                let mut clean = String::with_capacity(unescaped.len());
+                sanitize_into(&unescaped, &mut clean);
+                Cow::Owned(clean)
+            } else {
+                Cow::Owned(unescaped)
+            }
         }
     }
 
@@ -471,7 +611,7 @@ fn parse_field<'a>(p: &mut JsonParser<'a>, input: &mut ParsedInput<'a>, key: &st
     match key {
         "agent_state" => {
             if !p.is_null() {
-                input.agent_state = p.read_string();
+                input.agent_state = p.read_sanitized_string();
             }
         }
         "artifact_count" => input.artifact_count = p.read_u32(),
@@ -484,32 +624,32 @@ fn parse_field<'a>(p: &mut JsonParser<'a>, input: &mut ParsedInput<'a>, key: &st
         }
         "version" => {
             if !p.is_null() {
-                input.version = p.read_string();
+                input.version = p.read_sanitized_string();
             }
         }
         "plan_tier" => {
             if !p.is_null() {
-                input.plan_tier = p.read_string();
+                input.plan_tier = p.read_sanitized_string();
             }
         }
         "email" => {
             if !p.is_null() {
-                input.email = p.read_string();
+                input.email = p.read_sanitized_string();
             }
         }
         "conversation_id" => {
             if !p.is_null() {
-                input.conversation_id = p.read_string();
+                input.conversation_id = p.read_sanitized_string();
             }
         }
         "product" => {
             if !p.is_null() {
-                input.product = p.read_string();
+                input.product = p.read_sanitized_string();
             }
         }
         "cwd" => {
             if !p.is_null() {
-                input.working_dir = p.read_string();
+                input.working_dir = p.read_sanitized_string();
             }
         }
         "subagents" => {
@@ -585,7 +725,7 @@ fn parse_vim<'a>(p: &mut JsonParser<'a>, input: &mut ParsedInput<'a>) {
         p.skip_whitespace();
         if key == "mode" {
             if p.peek() == Some(b'"') {
-                input.vim_mode = p.read_string();
+                input.vim_mode = p.read_sanitized_string();
             } else {
                 p.skip_value();
             }
@@ -602,7 +742,7 @@ fn parse_vim<'a>(p: &mut JsonParser<'a>, input: &mut ParsedInput<'a>) {
 fn read_cost_value<'a>(p: &mut JsonParser<'a>) -> Cow<'a, str> {
     p.skip_whitespace();
     match p.peek() {
-        Some(b'"') => p.read_string(),
+        Some(b'"') => p.read_sanitized_string(),
         Some(b'0'..=b'9' | b'-') => Cow::Borrowed(p.read_number_str()),
         _ => {
             p.skip_value();
@@ -688,7 +828,7 @@ fn parse_vcs<'a>(p: &mut JsonParser<'a>, input: &mut ParsedInput<'a>) {
                 p.skip_whitespace();
                 p.advance();
                 if !p.is_null() {
-                    input.vcs_branch = p.read_string();
+                    input.vcs_branch = p.read_sanitized_string();
                 }
             }
             "dirty" => {
@@ -819,14 +959,14 @@ fn parse_model<'a>(p: &mut JsonParser<'a>, input: &mut ParsedInput<'a>) {
                 p.skip_whitespace();
                 p.advance();
                 if !p.is_null() {
-                    input.model_id = p.read_string();
+                    input.model_id = p.read_sanitized_string();
                 }
             }
             "display_name" => {
                 p.skip_whitespace();
                 p.advance();
                 if !p.is_null() {
-                    input.model_display_name = p.read_string();
+                    input.model_display_name = p.read_sanitized_string();
                 }
             }
             _ => {
