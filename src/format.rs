@@ -224,30 +224,39 @@ pub fn format_usd(raw: &str) -> Option<String> {
     Some(buf)
 }
 
-pub fn shorten_path(path: &str) -> String {
+pub fn write_shorten_path(buf: &mut String, path: &str) {
     if path.is_empty() {
-        return String::new();
+        return;
     }
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
-        .unwrap_or_default();
-    
-    let path_str = if !home.is_empty() && path.starts_with(&home) {
-        format!("~{}", &path[home.len()..])
-    } else {
-        path.to_string()
+        .ok();
+
+    let (use_tilde, suffix) = match home.as_deref() {
+        Some(h) if !h.is_empty() && path.starts_with(h) => (true, &path[h.len()..]),
+        _ => (false, path),
     };
 
-    if path_str.chars().count() > 25 {
+    let char_len = (if use_tilde { 1 } else { 0 }) + suffix.chars().count();
+    if char_len > 25 {
         let p = std::path::Path::new(path);
-        let base = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&path_str);
-        format!("...{base}")
-    } else {
-        path_str
+        if let Some(base) = p.file_name().and_then(|n| n.to_str()) {
+            buf.push_str("...");
+            buf.push_str(base);
+            return;
+        }
+        buf.push_str("...");
     }
+    if use_tilde {
+        buf.push('~');
+    }
+    buf.push_str(suffix);
+}
+
+pub fn shorten_path(path: &str) -> String {
+    let mut buf = String::with_capacity(path.len().min(32));
+    write_shorten_path(&mut buf, path);
+    buf
 }
 
 /// Calculate visible length of an ANSI string (stripping escape codes).

@@ -1,6 +1,9 @@
 use std::env;
 use std::fs;
+use std::sync::Mutex;
 use statusline::sys;
+
+static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn git_info_empty_dir() {
@@ -101,6 +104,7 @@ fn test_power_supply_detection() {
 
 #[test]
 fn test_tick_countdown_and_symlink_safety() {
+    let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = env::temp_dir().join(format!("agy_test_cache_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
@@ -128,6 +132,41 @@ fn test_tick_countdown_and_symlink_safety() {
         let meta = fs::symlink_metadata(&cache_file).unwrap();
         assert!(meta.file_type().is_file(), "Symlink should be atomically replaced by regular file");
         assert_eq!(fs::read_to_string(&target).unwrap(), "9999:9999999999\n", "Symlink target must remain untouched");
+    }
+
+    env::remove_var("STATUSLINE_CACHE_DIR");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_cache_dir_creation_and_symlink_dir_guard() {
+    let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = env::temp_dir().join(format!("agy_test_cache_dir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+
+    // Non-existent nested cache dir with trailing slash is trimmed and created automatically
+    let nested = base.join("nested").join("cache");
+    let nested_with_slash = format!("{}/", nested.display());
+    env::set_var("STATUSLINE_CACHE_DIR", &nested_with_slash);
+    assert_eq!(sys::cache_dir(), nested);
+    assert_eq!(sys::tick_countdown(1800, "gemini", "5h"), 1800);
+    let uid = sys::cache_uid();
+    assert!(nested.join(format!("agy_quota_gemini_5h_reset_{uid}")).is_file());
+
+    // Symlinked cache directory must be rejected on write
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_dir = base.join("real_target_dir");
+        let link_dir = base.join("symlink_cache_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+        env::set_var("STATUSLINE_CACHE_DIR", &link_dir);
+        assert_eq!(sys::tick_countdown(1200, "gemini", "wk"), 1200);
+        assert!(
+            !real_dir.join(format!("agy_quota_gemini_wk_reset_{uid}")).exists(),
+            "Cache write must not traverse symlinked parent directory"
+        );
     }
 
     env::remove_var("STATUSLINE_CACHE_DIR");

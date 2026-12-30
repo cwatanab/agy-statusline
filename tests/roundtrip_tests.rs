@@ -262,12 +262,12 @@ fn subagent_zero_hidden() {
         stripped_zero
     );
 
-    let json_some = r#"{"agent_state":"idle","subagents":["worker1"],"terminal_width":120}"#;
+    let json_some = r#"{"agent_state":"idle","subagents":["only-one"],"terminal_width":120}"#;
     let out_some = run_statusline(json_some, &["--classic"]).unwrap();
     let stripped_some = strip_ansi(&out_some);
     assert!(
-        stripped_some.contains("subagents"),
-        "Non-zero subagents should display subagents badge: {}",
+        stripped_some.contains("subagents 1"),
+        "Single-element subagents array should display 'subagents 1': {}",
         stripped_some
     );
 }
@@ -322,14 +322,13 @@ fn multi_turn_context_token_harmony() {
 }
 
 #[test]
-fn version_flag_reports_v0_3_5() {
-    let out = run_statusline("{}", &["--version"]).unwrap();
-    assert!(out.contains("0.3.5"), "Version output reports 0.3.5: {}", out);
-    assert!(!out.contains("0.3.4"), "Version output does not contain stale 0.3.4");
-    assert!(!out.contains("0.3.3"), "Version output does not contain stale 0.3.3");
-    assert!(!out.contains("0.3.2"), "Version output does not contain stale 0.3.2");
-    assert!(!out.contains("0.3.1"), "Version output does not contain stale 0.3.1");
-    assert!(!out.contains("0.2.6"), "Version output does not contain stale 0.2.6");
+fn version_flag_reports_v0_3_6() {
+    for flag in ["--version", "-v", "version"] {
+        let out = run_statusline("{}", &[flag]).unwrap();
+        assert!(out.contains("0.3.6"), "Version output for {flag} reports 0.3.6: {out}");
+        assert!(!out.contains("0.3.5"), "Version output does not contain stale 0.3.5");
+        assert!(!out.contains("0.3.4"), "Version output does not contain stale 0.3.4");
+    }
 }
 
 #[test]
@@ -549,9 +548,9 @@ fn session_cost_telemetry() {
 }
 
 #[test]
-fn legend_reports_v0_3_5() {
+fn legend_reports_v0_3_6() {
     let out = strip_ansi(&run_statusline("{}", &["--legend"]).unwrap());
-    assert!(out.contains("0.3.5"), "Legend reports 0.3.5");
+    assert!(out.contains("0.3.6"), "Legend reports 0.3.6");
     assert!(out.contains("State: UNKNOWN"), "Legend includes unknown state");
     assert!(out.contains("Session Cost"), "Legend includes Session Cost");
     assert!(out.contains("Host Diagnostics"), "Legend includes Host Diagnostics");

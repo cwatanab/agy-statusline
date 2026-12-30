@@ -5,7 +5,7 @@ use std::process;
 use statusline::parse;
 use statusline::render;
 
-const LEGEND_TEXT: &str = "\x1b[92m\x1b[1m🚀 Antigravity CLI Maximized Statusline Legend (v0.3.5)\x1b[0m
+const LEGEND_TEXT: &str = "\x1b[92m\x1b[1m🚀 Antigravity CLI Maximized Statusline Legend (v0.3.6)\x1b[0m
 This statusline adapts dynamically to terminal width and displays high-density system & agent telemetry.
 
 \x1b[1mLAYOUTS & AUTO-PACKING:\x1b[0m
@@ -54,11 +54,11 @@ fn main() {
 
     for arg in env::args().skip(1) {
         match arg.as_str() {
-            "--version" | "-v" => {
-                println!("Antigravity CLI Statusline v0.3.5");
+            "--version" | "-v" | "-version" | "version" => {
+                println!("Antigravity CLI Statusline v0.3.6");
                 process::exit(0);
             }
-            "--legend" | "-l" | "legend" => {
+            "--legend" | "-l" | "-legend" | "legend" => {
                 print_legend();
                 process::exit(0);
             }
@@ -71,7 +71,7 @@ fn main() {
             "--medium-wide" => {
                 override_cols = Some(150);
             }
-            "--classic" | "--no-nerdfont" | "--compatibility" => {
+            "--classic" | "-classic" | "-c" | "classic" | "--no-nerdfont" | "-no-nerdfont" | "-nonerdfont" | "--compatibility" | "-compatibility" => {
                 use_classic = true;
             }
             "--no-state" | "-nostate" => {

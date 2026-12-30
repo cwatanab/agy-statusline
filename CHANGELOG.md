@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-30
+
+### Added & Upstream Sync
+- **アップストリーム v0.3.6 同期（キャッシュ堅牢化 & クロスプラットフォーム対応）**:
+  - `STATUSLINE_CACHE_DIR` の末尾セパレータ正規化（`/`・`\` 両対応）および Windows デフォルトキャッシュ先（`%TEMP%\agy-statusline-cache`）への整合。
+  - `write_cache_atomic` に親ディレクトリ自動作成とシンボリックリンク / ReparsePoint 親ディレクトリ拒否ガードを追加し、キャッシュ安全性を強化。
+  - 非 Linux 環境（Windows / macOS）でも `PATH` 直接走査で `tailscale` 実行ファイルを検出し、60 秒キャッシュ付きで Tailscale IPv4 を取得可能に対応。
+  - CLI フラグ互換性を拡充（`-version`, `version`, `-legend`, `-c`, `-classic`, `classic` 等）。
+- **パフォーマンス最適化**:
+  - レンダラー（`src/render.rs`）のセグメント・バッジ描画をフラットアリーナバッファ方式（`seg_arena` / `badge_arena` + 再利用 `scratch`）および `write_shorten_path` 直接書込へ刷新し、1 フレームあたりのヒープ確保回数を大幅削減。
+  - キャッシュ読込（`read_small_file_no_symlink`）および `/sys/class/power_supply` 読込（`read_small_trimmed`）をスタックバッファ化。
+- **バージョン表記・凡例の更新**:
+  - CLI バージョンフラグ（`-v`, `--version`）および凡例（`--legend`）を `v0.3.6` に更新。
+
 ## [0.3.5] - 2026-12-10
 
 ### Added & Upstream Sync

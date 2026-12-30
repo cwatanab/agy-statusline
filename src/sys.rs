@@ -141,8 +141,12 @@ static CACHED_UID: OnceLock<u32> = OnceLock::new();
 
 pub fn cache_dir() -> PathBuf {
     if let Ok(dir) = env::var("STATUSLINE_CACHE_DIR") {
-        let trimmed = dir.trim_end_matches('/');
+        let trimmed = dir.trim_end_matches(['/', '\\']);
         if !trimmed.is_empty() {
+            #[cfg(windows)]
+            if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+                return PathBuf::from(format!("{trimmed}\\"));
+            }
             return PathBuf::from(trimmed);
         }
         if dir.starts_with('/') {
@@ -152,7 +156,7 @@ pub fn cache_dir() -> PathBuf {
     if cfg!(unix) {
         PathBuf::from("/tmp")
     } else {
-        env::temp_dir()
+        env::temp_dir().join("agy-statusline-cache")
     }
 }
 
@@ -202,17 +206,49 @@ fn parse_strict_pos_int(s: &str) -> Option<i64> {
     Some(val)
 }
 
-/// Read a cache file only if it is a regular non-symlink file (prevents FIFO hangs and symlink attacks).
-fn read_regular_file_no_symlink(path: &Path) -> Option<String> {
+/// Read a small cache file into a stack buffer only if it is a regular non-symlink file
+/// (prevents FIFO hangs, symlink/reparse-point attacks, and avoids heap allocation).
+fn read_small_file_no_symlink<'a>(path: &Path, buf: &'a mut [u8]) -> Option<&'a str> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    fs::read_to_string(path).ok()
+    let mut file = File::open(path).ok()?;
+    let n = file.read(buf).ok()?;
+    if n == buf.len() {
+        // Guard against unexpectedly large/corrupted cache files
+        let mut extra = [0u8; 1];
+        if matches!(file.read(&mut extra), Ok(1..)) {
+            return None;
+        }
+    }
+    std::str::from_utf8(&buf[..n]).ok()
 }
 
 /// Write cache content atomically via a unique temp file in the same directory and rename.
 fn write_cache_atomic(cache_file: &Path, content: &str) {
+    if let Some(parent) = cache_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    if fs::create_dir_all(parent).is_err() {
+                        return;
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(parent) {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let pid = std::process::id();
     let base_os = cache_file.as_os_str();
     let mut tmp_path = PathBuf::new();
@@ -277,8 +313,9 @@ pub fn tick_countdown(val: i64, pool: &str, window: &str) -> i64 {
         return val;
     };
 
-    if let Some(raw) = read_regular_file_no_symlink(&cache_file) {
-        let cached = raw.strip_suffix('\n').unwrap_or(&raw);
+    let mut buf = [0u8; 64];
+    if let Some(raw) = read_small_file_no_symlink(&cache_file, &mut buf) {
+        let cached = raw.trim_end_matches(['\r', '\n']);
         if let Some((v_str, t_str)) = cached.split_once(':') {
             if let (Some(orig_val), Some(orig_time)) =
                 (parse_strict_pos_int(v_str), parse_strict_pos_int(t_str))
@@ -300,20 +337,38 @@ pub fn tick_countdown(val: i64, pool: &str, window: &str) -> i64 {
     val
 }
 
-fn get_tailscale_ip() -> Option<String> {
-    if !cfg!(target_os = "linux") {
-        return None;
+#[cfg(not(target_os = "linux"))]
+fn find_executable_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
     }
-    let sys_net = Path::new("/sys/class/net");
-    if sys_net.is_dir() && !sys_net.join("tailscale0").is_dir() {
-        return None;
+    None
+}
+
+fn get_tailscale_ip() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let sys_net = Path::new("/sys/class/net");
+        if sys_net.is_dir() && !sys_net.join("tailscale0").is_dir() {
+            return None;
+        }
     }
 
     let now = now_epoch();
     let ts_cache = cache_dir().join(format!("agy_ts_ip_{}", cache_uid()));
 
-    if let (Some(now_sec), Some(raw)) = (now, read_regular_file_no_symlink(&ts_cache)) {
-        let cached = raw.strip_suffix('\n').unwrap_or(&raw);
+    let mut buf = [0u8; 64];
+    if let (Some(now_sec), Some(raw)) = (now, read_small_file_no_symlink(&ts_cache, &mut buf)) {
+        let cached = raw.trim_end_matches(['\r', '\n']);
         if let Some((ip_part, ts_str)) = cached.split_once(':') {
             if ip_part.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 if let Some(ts_time) = parse_strict_pos_int(ts_str) {
@@ -331,20 +386,45 @@ fn get_tailscale_ip() -> Option<String> {
     }
 
     let mut ts_ip = String::new();
-    if let Ok(output) = Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "dev", "tailscale0"])
-        .output()
+    #[cfg(target_os = "linux")]
     {
-        if output.status.success() {
-            if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-                let mut tokens = stdout.split_whitespace();
-                while let Some(tok) = tokens.next() {
-                    if tok == "inet" {
-                        if let Some(cidr) = tokens.next() {
-                            let ip = cidr.split('/').next().unwrap_or("");
-                            if !ip.is_empty() && ip.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                                ts_ip.push_str(ip);
-                                break;
+        if let Ok(output) = Command::new("ip")
+            .args(["-4", "-o", "addr", "show", "dev", "tailscale0"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                    let mut tokens = stdout.split_whitespace();
+                    while let Some(tok) = tokens.next() {
+                        if tok == "inet" {
+                            if let Some(cidr) = tokens.next() {
+                                let ip = cidr.split('/').next().unwrap_or("");
+                                if !ip.is_empty() && ip.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                                    ts_ip.push_str(ip);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let names: &[&str] = if cfg!(windows) {
+            &["tailscale.exe", "tailscale"]
+        } else {
+            &["tailscale"]
+        };
+        if let Some(exe) = find_executable_in_path(names) {
+            if let Ok(output) = Command::new(exe).args(["ip", "-4"]).output() {
+                if output.status.success() {
+                    if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                        if let Some(first) = stdout.split_whitespace().next() {
+                            if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                                ts_ip.push_str(first);
                             }
                         }
                     }
@@ -397,6 +477,13 @@ pub fn get_host_info() -> Option<String> {
     Some(hostname)
 }
 
+#[inline]
+fn read_small_trimmed<'a>(path: &Path, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let mut f = File::open(path).ok()?;
+    let n = f.read(buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok().map(str::trim)
+}
+
 pub fn get_power_info() -> Option<PowerInfo> {
     let env_dir = env::var("STATUSLINE_POWER_SUPPLY_DIR")
         .ok()
@@ -412,6 +499,7 @@ pub fn get_power_info() -> Option<PowerInfo> {
             let mut has_sys_battery = false;
             let mut has_ac_adapter = false;
             let mut sys_bat_cap = None;
+            let mut sbuf = [0u8; 64];
 
             if let Ok(entries) = fs::read_dir(&power_dir) {
                 for entry in entries.flatten() {
@@ -419,13 +507,12 @@ pub fn get_power_info() -> Option<PowerInfo> {
                     if !path.is_dir() {
                         continue;
                     }
-                    let dev_name = entry.file_name().to_string_lossy().to_string();
+                    let file_name = entry.file_name();
+                    let dev_name = file_name.to_string_lossy();
 
                     // Skip peripheral devices (mice, keyboards, controllers)
-                    if let Ok(scope) = fs::read_to_string(path.join("scope")) {
-                        if scope.trim() == "Device" {
-                            continue;
-                        }
+                    if read_small_trimmed(&path.join("scope"), &mut sbuf) == Some("Device") {
+                        continue;
                     }
                     if dev_name.starts_with("hidpp_")
                         || dev_name.contains("mouse")
@@ -434,9 +521,8 @@ pub fn get_power_info() -> Option<PowerInfo> {
                         continue;
                     }
 
-                    let psy_type = fs::read_to_string(path.join("type"))
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
+                    let mut type_buf = [0u8; 64];
+                    let psy_type = read_small_trimmed(&path.join("type"), &mut type_buf).unwrap_or("");
 
                     // Check for AC / Mains / USB chargers
                     if psy_type == "Mains"
@@ -446,29 +532,24 @@ pub fn get_power_info() -> Option<PowerInfo> {
                         || dev_name.starts_with("Mains")
                     {
                         has_ac_adapter = true;
-                        if let Ok(online) = fs::read_to_string(path.join("online")) {
-                            if online.trim() == "1" {
-                                ac_connected = true;
-                            }
+                        if read_small_trimmed(&path.join("online"), &mut sbuf) == Some("1") {
+                            ac_connected = true;
                         }
                     } else if psy_type == "USB" {
-                        if !dev_name.contains("ucsi-source") {
-                            if let Ok(online) = fs::read_to_string(path.join("online")) {
-                                if online.trim() == "1" {
-                                    ac_connected = true;
-                                    has_ac_adapter = true;
-                                }
-                            }
+                        if !dev_name.contains("ucsi-source")
+                            && read_small_trimmed(&path.join("online"), &mut sbuf) == Some("1")
+                        {
+                            ac_connected = true;
+                            has_ac_adapter = true;
                         }
                     } else if psy_type == "Battery" || psy_type == "UPS" || dev_name.starts_with("BAT") {
                         has_sys_battery = true;
                         if sys_bat_cap.is_none() {
-                            if let Ok(cap_str) = fs::read_to_string(path.join("capacity")) {
-                                sys_bat_cap = cap_str.trim().parse::<u32>().ok();
+                            if let Some(cap_str) = read_small_trimmed(&path.join("capacity"), &mut sbuf) {
+                                sys_bat_cap = cap_str.parse::<u32>().ok();
                             }
                         }
-                        if let Ok(status) = fs::read_to_string(path.join("status")) {
-                            let s = status.trim();
+                        if let Some(s) = read_small_trimmed(&path.join("status"), &mut sbuf) {
                             if s == "Charging" || s == "Full" || s == "Not charging" {
                                 ac_connected = true;
                             }

@@ -54,6 +54,10 @@ fn nullable_strings() {
 #[test]
 fn subagents_count() {
     assert_eq!(
+        parse_input(r#"{"subagents": ["only-one"]}"#).subagent_count,
+        1
+    );
+    assert_eq!(
         parse_input(r#"{"subagents": ["a","b","c"]}"#).subagent_count,
         3
     );

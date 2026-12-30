@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 use crate::bar::{append_bar, append_badge, append_quota_bar, usage_color};
-use crate::format::{write_pct_display, write_human_format, write_usd, shorten_path, visible_len};
+use crate::format::{write_pct_display, write_human_format, write_shorten_path, write_usd, visible_len};
 use crate::icons::{
     select_icons, ANSI_BRIGHT_BLUE, ANSI_BRIGHT_CYAN, ANSI_BRIGHT_GREEN, ANSI_BRIGHT_MAGENTA,
     BOLD, RESET,
@@ -186,64 +186,59 @@ pub fn render_line_with_filter(
         (10, 8)
     };
 
-    // Preallocate single buffer for entire output
+    // Preallocate flat arenas to avoid per-segment and per-badge heap allocations
     let mut out = String::with_capacity(1024);
-
-    // ─── 1. Powerline LINE1 Assembly ─────────────────────────────────────────
-    let mut seg_bufs: [String; 12] = [
-        String::new(), String::new(), String::new(), String::new(),
-        String::new(), String::new(), String::new(), String::new(),
-        String::new(), String::new(), String::new(), String::new(),
-    ];
+    let mut seg_arena = String::with_capacity(256);
+    let mut seg_ranges: [(usize, usize); 12] = [(0, 0); 12];
     let mut seg_bgs: [&'static str; 12] = [""; 12];
     let mut seg_fgs: [&'static str; 12] = [""; 12];
     let mut seg_count = 0;
 
+    // ─── 1. Powerline LINE1 Assembly ─────────────────────────────────────────
     // 1.1 State
     if filter.show_state {
+        let start = seg_arena.len();
         match input.agent_state.as_ref() {
             "idle" => {
-                let _ = write!(seg_bufs[seg_count], "{} READY", icons.state_ready);
+                let _ = write!(seg_arena, "{} READY", icons.state_ready);
                 seg_bgs[seg_count] = icons.theme.bg_ready;
                 seg_fgs[seg_count] = icons.theme.fg_ready_text;
-                seg_count += 1;
             }
             "thinking" => {
-                let _ = write!(seg_bufs[seg_count], "{} THINKING", icons.state_thinking);
+                let _ = write!(seg_arena, "{} THINKING", icons.state_thinking);
                 seg_bgs[seg_count] = icons.theme.bg_thinking;
                 seg_fgs[seg_count] = icons.theme.fg_thinking_text;
-                seg_count += 1;
             }
             "working" => {
-                let _ = write!(seg_bufs[seg_count], "{} WORKING", icons.state_working);
+                let _ = write!(seg_arena, "{} WORKING", icons.state_working);
                 seg_bgs[seg_count] = icons.theme.bg_working;
                 seg_fgs[seg_count] = icons.theme.fg_working_text;
-                seg_count += 1;
             }
             "tool_use" => {
-                let _ = write!(seg_bufs[seg_count], "{} TOOL", icons.state_tool);
+                let _ = write!(seg_arena, "{} TOOL", icons.state_tool);
                 seg_bgs[seg_count] = icons.theme.bg_tool;
                 seg_fgs[seg_count] = icons.theme.fg_tool_text;
-                seg_count += 1;
             }
             other => {
-                let _ = write!(seg_bufs[seg_count], "{} {}", icons.state_unknown, other.to_uppercase());
+                let _ = write!(seg_arena, "{} {}", icons.state_unknown, other.to_uppercase());
                 seg_bgs[seg_count] = icons.theme.bg_unknown;
                 seg_fgs[seg_count] = icons.theme.fg_unknown_text;
-                seg_count += 1;
             }
         }
+        seg_ranges[seg_count] = (start, seg_arena.len());
+        seg_count += 1;
     }
 
     // 1.2 Vim Editor Mode
     if filter.show_vim && !input.vim_mode.is_empty() {
+        let start = seg_arena.len();
         let mode_raw = input.vim_mode.as_ref();
         let is_normal = mode_raw.eq_ignore_ascii_case("NORMAL");
         let is_insert = mode_raw.eq_ignore_ascii_case("INSERT");
         let is_visual = mode_raw.len() >= 6 && mode_raw[..6].eq_ignore_ascii_case("VISUAL");
 
         if classic {
-            let _ = write!(seg_bufs[seg_count], "[{}]", mode_raw);
+            let _ = write!(seg_arena, "[{}]", mode_raw);
             seg_bgs[seg_count] = if is_normal {
                 ANSI_BRIGHT_BLUE
             } else if is_insert {
@@ -255,7 +250,7 @@ pub fn render_line_with_filter(
             };
             seg_fgs[seg_count] = BOLD;
         } else {
-            seg_bufs[seg_count].push_str(mode_raw);
+            seg_arena.push_str(mode_raw);
             if is_normal {
                 seg_bgs[seg_count] = "\x1b[48;5;33m";
                 seg_fgs[seg_count] = "\x1b[38;5;255m\x1b[1m";
@@ -270,6 +265,7 @@ pub fn render_line_with_filter(
                 seg_fgs[seg_count] = "\x1b[38;5;232m\x1b[1m";
             }
         }
+        seg_ranges[seg_count] = (start, seg_arena.len());
         seg_count += 1;
     }
 
@@ -281,13 +277,15 @@ pub fn render_line_with_filter(
             input.vcs_dirty,
         );
         if !vcs_branch.is_empty() {
+            let start = seg_arena.len();
             if vcs_dirty {
-                let _ = write!(seg_bufs[seg_count], "{} {}*", icons.vcs, vcs_branch);
+                let _ = write!(seg_arena, "{} {}*", icons.vcs, vcs_branch);
             } else {
-                let _ = write!(seg_bufs[seg_count], "{} {}", icons.vcs, vcs_branch);
+                let _ = write!(seg_arena, "{} {}", icons.vcs, vcs_branch);
             }
             seg_bgs[seg_count] = if vcs_dirty { icons.theme.bg_git_dirty } else { icons.theme.bg_git_clean };
             seg_fgs[seg_count] = if vcs_dirty { icons.theme.fg_git_dirty_text } else { icons.theme.fg_git_clean_text };
+            seg_ranges[seg_count] = (start, seg_arena.len());
             seg_count += 1;
         }
     }
@@ -300,85 +298,99 @@ pub fn render_line_with_filter(
             input.model_id.as_ref()
         };
         if !model_disp.is_empty() {
+            let start = seg_arena.len();
             if classic || icons.model.is_empty() {
-                seg_bufs[seg_count].push_str(model_disp);
+                seg_arena.push_str(model_disp);
             } else {
-                let _ = write!(seg_bufs[seg_count], "{} {}", icons.model, model_disp);
+                let _ = write!(seg_arena, "{} {}", icons.model, model_disp);
             }
             seg_bgs[seg_count] = icons.theme.bg_model;
             seg_fgs[seg_count] = icons.theme.fg_model_text;
+            seg_ranges[seg_count] = (start, seg_arena.len());
             seg_count += 1;
         }
     }
 
     // 1.5 Directory
     if filter.show_dir && !input.working_dir.is_empty() {
-        let cwd_short = shorten_path(input.working_dir.as_ref());
-        if !cwd_short.is_empty() {
-            if classic || icons.dir.is_empty() {
-                seg_bufs[seg_count] = cwd_short;
-            } else {
-                let _ = write!(seg_bufs[seg_count], "{} {}", icons.dir, cwd_short);
-            }
+        let start = seg_arena.len();
+        if !classic && !icons.dir.is_empty() {
+            seg_arena.push_str(icons.dir);
+            seg_arena.push(' ');
+        }
+        let path_start = seg_arena.len();
+        write_shorten_path(&mut seg_arena, input.working_dir.as_ref());
+        if seg_arena.len() > path_start {
             seg_bgs[seg_count] = icons.theme.bg_dir;
             seg_fgs[seg_count] = icons.theme.fg_dir_text;
+            seg_ranges[seg_count] = (start, seg_arena.len());
             seg_count += 1;
+        } else {
+            seg_arena.truncate(start);
         }
     }
 
     // 1.6 User Plan & Account
     if filter.show_account && (!input.plan_tier.is_empty() || !input.email.is_empty()) && cols >= 130 {
-        if !input.plan_tier.is_empty() && !input.email.is_empty() {
-            let _ = write!(seg_bufs[seg_count], "{} ({})", input.plan_tier, input.email);
-        } else if !input.plan_tier.is_empty() {
-            seg_bufs[seg_count].push_str(input.plan_tier.as_ref());
-        } else {
-            seg_bufs[seg_count].push_str(input.email.as_ref());
-        }
+        let start = seg_arena.len();
         if !classic {
-            seg_bufs[seg_count].insert_str(0, "👤 ");
+            seg_arena.push_str("👤 ");
+        }
+        if !input.plan_tier.is_empty() && !input.email.is_empty() {
+            let _ = write!(seg_arena, "{} ({})", input.plan_tier, input.email);
+        } else if !input.plan_tier.is_empty() {
+            seg_arena.push_str(input.plan_tier.as_ref());
+        } else {
+            seg_arena.push_str(input.email.as_ref());
         }
         seg_bgs[seg_count] = icons.theme.bg_meta;
         seg_fgs[seg_count] = icons.theme.fg_meta_text;
+        seg_ranges[seg_count] = (start, seg_arena.len());
         seg_count += 1;
     }
 
     // 1.7 Conversation ID
     if filter.show_conv && !input.conversation_id.is_empty() && cols >= 80 {
+        let start = seg_arena.len();
         let conv_prefix = if input.conversation_id.len() > 8 {
             &input.conversation_id[..8]
         } else {
             input.conversation_id.as_ref()
         };
         if classic || icons.conv.is_empty() {
-            seg_bufs[seg_count].push_str(conv_prefix);
+            seg_arena.push_str(conv_prefix);
         } else {
-            let _ = write!(seg_bufs[seg_count], "{} {}", icons.conv, conv_prefix);
+            let _ = write!(seg_arena, "{} {}", icons.conv, conv_prefix);
         }
         seg_bgs[seg_count] = icons.theme.bg_meta;
         seg_fgs[seg_count] = icons.theme.fg_meta_text;
+        seg_ranges[seg_count] = (start, seg_arena.len());
         seg_count += 1;
     }
 
     // 1.8 Host Info
     if filter.show_host && cols >= 110 {
         if let Some(host_info) = get_host_info() {
+            let start = seg_arena.len();
             if classic {
-                seg_bufs[seg_count] = host_info;
+                seg_arena.push_str(&host_info);
             } else {
-                let _ = write!(seg_bufs[seg_count], "\u{F048B} {host_info}");
+                let _ = write!(seg_arena, "\u{F048B} {host_info}");
             }
             seg_bgs[seg_count] = icons.theme.bg_meta;
             seg_fgs[seg_count] = icons.theme.fg_meta_text;
+            seg_ranges[seg_count] = (start, seg_arena.len());
             seg_count += 1;
         }
     }
 
     // 1.9 Version
     if filter.show_version && !input.version.is_empty() && cols >= 120 {
-        let _ = write!(seg_bufs[seg_count], "v{}", input.version);
+        let start = seg_arena.len();
+        let _ = write!(seg_arena, "v{}", input.version);
         seg_bgs[seg_count] = icons.theme.bg_meta;
         seg_fgs[seg_count] = icons.theme.fg_meta_text;
+        seg_ranges[seg_count] = (start, seg_arena.len());
         seg_count += 1;
     }
 
@@ -389,7 +401,8 @@ pub fn render_line_with_filter(
         }
         let mut total = if classic { 0 } else { 2 };
         for i in 0..count {
-            let text_len = visible_len(&seg_bufs[i]);
+            let (s, e) = seg_ranges[i];
+            let text_len = visible_len(&seg_arena[s..e]);
             total += if classic { text_len + 1 } else { text_len + 3 };
         }
         total
@@ -412,11 +425,12 @@ pub fn render_line_with_filter(
             } else {
                 None
             };
+            let (s, e) = seg_ranges[i];
             append_segment(
                 &mut out,
                 seg_bgs[i],
                 seg_fgs[i],
-                &seg_bufs[i],
+                &seg_arena[s..e],
                 next_bg,
                 classic,
             );
@@ -425,16 +439,14 @@ pub fn render_line_with_filter(
     }
 
     // ─── 2. Telemetry Badges Stream Engine ─────────────────────────────────────
-    let mut badge_bufs: [String; 13] = [
-        String::new(), String::new(), String::new(), String::new(),
-        String::new(), String::new(), String::new(), String::new(),
-        String::new(), String::new(), String::new(), String::new(),
-        String::new(),
-    ];
+    let mut badge_arena = String::with_capacity(1024);
+    let mut badge_ranges: [(usize, usize); 13] = [(0, 0); 13];
     let mut badge_count = 0;
+    let mut scratch = String::with_capacity(64);
 
     // 2.1 Context Usage Bar
     if filter.show_context_usage {
+        let start = badge_arena.len();
         let pct_int = input.used_percentage as usize;
         let fill_color = usage_color(input.used_percentage);
 
@@ -449,21 +461,21 @@ pub fn render_line_with_filter(
         };
 
         if classic {
-            let _ = write!(badge_bufs[badge_count], "\x1b[90mctx {fill_color}");
-            append_bar(&mut badge_bufs[badge_count], input.used_percentage, bar_len, "76", true);
-            let _ = write!(badge_bufs[badge_count], " \x1b[97m{BOLD}");
-            write_pct_display(&mut badge_bufs[badge_count], input.used_percentage);
-            badge_bufs[badge_count].push_str("%\x1b[0m");
+            let _ = write!(badge_arena, "\x1b[90mctx {fill_color}");
+            append_bar(&mut badge_arena, input.used_percentage, bar_len, "76", true);
+            let _ = write!(badge_arena, " \x1b[97m{BOLD}");
+            write_pct_display(&mut badge_arena, input.used_percentage);
+            badge_arena.push_str("%\x1b[0m");
             if input.context_window_size > 0 {
-                badge_bufs[badge_count].push_str(" \x1b[90m(");
-                write_human_format(&mut badge_bufs[badge_count], ctx_used);
-                badge_bufs[badge_count].push('/');
-                write_human_format(&mut badge_bufs[badge_count], input.context_window_size);
-                badge_bufs[badge_count].push_str(")\x1b[0m");
+                badge_arena.push_str(" \x1b[90m(");
+                write_human_format(&mut badge_arena, ctx_used);
+                badge_arena.push('/');
+                write_human_format(&mut badge_arena, input.context_window_size);
+                badge_arena.push_str(")\x1b[0m");
             } else if ctx_used > 0 {
-                badge_bufs[badge_count].push_str(" \x1b[90m(");
-                write_human_format(&mut badge_bufs[badge_count], ctx_used);
-                badge_bufs[badge_count].push_str(")\x1b[0m");
+                badge_arena.push_str(" \x1b[90m(");
+                write_human_format(&mut badge_arena, ctx_used);
+                badge_arena.push_str(")\x1b[0m");
             }
         } else {
             let bar_c = if pct_int >= 90 { "197" } else { "214" };
@@ -471,26 +483,27 @@ pub fn render_line_with_filter(
             let bar_bg = "235";
             let icon_cb = icons.context_bar;
             let _ = write!(
-                badge_bufs[badge_count],
+                badge_arena,
                 "\x1b[38;5;{label_bg}m\x1b[48;5;{label_bg}m\x1b[38;5;220m{icon_cb} ctx\x1b[48;5;{bar_bg}m "
             );
-            append_bar(&mut badge_bufs[badge_count], input.used_percentage, bar_len, bar_c, false);
-            let _ = write!(badge_bufs[badge_count], "\x1b[48;5;{label_bg}m \x1b[38;5;220m\x1b[1m");
-            write_pct_display(&mut badge_bufs[badge_count], input.used_percentage);
-            badge_bufs[badge_count].push_str("%\x1b[22m");
+            append_bar(&mut badge_arena, input.used_percentage, bar_len, bar_c, false);
+            let _ = write!(badge_arena, "\x1b[48;5;{label_bg}m \x1b[38;5;220m\x1b[1m");
+            write_pct_display(&mut badge_arena, input.used_percentage);
+            badge_arena.push_str("%\x1b[22m");
             if input.context_window_size > 0 {
-                badge_bufs[badge_count].push_str(" \x1b[38;5;250m(");
-                write_human_format(&mut badge_bufs[badge_count], ctx_used);
-                badge_bufs[badge_count].push('/');
-                write_human_format(&mut badge_bufs[badge_count], input.context_window_size);
-                badge_bufs[badge_count].push(')');
+                badge_arena.push_str(" \x1b[38;5;250m(");
+                write_human_format(&mut badge_arena, ctx_used);
+                badge_arena.push('/');
+                write_human_format(&mut badge_arena, input.context_window_size);
+                badge_arena.push(')');
             } else if ctx_used > 0 {
-                badge_bufs[badge_count].push_str(" \x1b[38;5;250m(");
-                write_human_format(&mut badge_bufs[badge_count], ctx_used);
-                badge_bufs[badge_count].push(')');
+                badge_arena.push_str(" \x1b[38;5;250m(");
+                write_human_format(&mut badge_arena, ctx_used);
+                badge_arena.push(')');
             }
-            let _ = write!(badge_bufs[badge_count], "\x1b[0m\x1b[38;5;{label_bg}m\x1b[0m");
+            let _ = write!(badge_arena, "\x1b[0m\x1b[38;5;{label_bg}m\x1b[0m");
         }
+        badge_ranges[badge_count] = (start, badge_arena.len());
         badge_count += 1;
     }
 
@@ -498,48 +511,50 @@ pub fn render_line_with_filter(
     if filter.show_tokens_usage {
         let context_used = input.total_input_tokens + input.total_output_tokens;
         if context_used > 0 {
+            let start = badge_arena.len();
             if classic {
-                badge_bufs[badge_count].push_str("(total: ");
-                write_human_format(&mut badge_bufs[badge_count], input.total_input_tokens);
-                badge_bufs[badge_count].push('/');
-                write_human_format(&mut badge_bufs[badge_count], input.total_output_tokens);
+                badge_arena.push_str("(total: ");
+                write_human_format(&mut badge_arena, input.total_input_tokens);
+                badge_arena.push('/');
+                write_human_format(&mut badge_arena, input.total_output_tokens);
                 if input.turn_input_tokens > 0 || input.turn_output_tokens > 0 {
-                    badge_bufs[badge_count].push_str(" | turn: +");
-                    write_human_format(&mut badge_bufs[badge_count], input.turn_input_tokens);
-                    badge_bufs[badge_count].push('/');
-                    write_human_format(&mut badge_bufs[badge_count], input.turn_output_tokens);
+                    badge_arena.push_str(" | turn: +");
+                    write_human_format(&mut badge_arena, input.turn_input_tokens);
+                    badge_arena.push('/');
+                    write_human_format(&mut badge_arena, input.turn_output_tokens);
                 }
-                badge_bufs[badge_count].push(')');
+                badge_arena.push(')');
             } else {
-                let mut tok_val = String::with_capacity(32);
-                tok_val.push_str("total: ");
-                write_human_format(&mut tok_val, input.total_input_tokens);
-                tok_val.push('/');
-                write_human_format(&mut tok_val, input.total_output_tokens);
+                scratch.clear();
+                scratch.push_str("total: ");
+                write_human_format(&mut scratch, input.total_input_tokens);
+                scratch.push('/');
+                write_human_format(&mut scratch, input.total_output_tokens);
                 if input.turn_input_tokens > 0 || input.turn_output_tokens > 0 {
-                    tok_val.push_str(" | turn: +");
-                    write_human_format(&mut tok_val, input.turn_input_tokens);
-                    tok_val.push('/');
-                    write_human_format(&mut tok_val, input.turn_output_tokens);
+                    scratch.push_str(" | turn: +");
+                    write_human_format(&mut scratch, input.turn_input_tokens);
+                    scratch.push('/');
+                    write_human_format(&mut scratch, input.turn_output_tokens);
                 }
-                append_badge(&mut badge_bufs[badge_count], icons.token_sum, &tok_val, "220", false);
+                append_badge(&mut badge_arena, icons.token_sum, &scratch, "220", false);
             }
+            badge_ranges[badge_count] = (start, badge_arena.len());
             badge_count += 1;
         }
     }
 
     // 2.3 Session Cost
     if filter.show_cost && !input.cost_total.is_empty() {
-        let mut cost_val = String::with_capacity(28);
+        scratch.clear();
         if input.cost_estimated {
-            cost_val.push('~');
+            scratch.push('~');
         }
-        if let Some(dollars) = write_usd(&mut cost_val, &input.cost_total) {
+        if let Some(dollars) = write_usd(&mut scratch, &input.cost_total) {
             if !input.cost_subagent.is_empty() {
-                let before_len = cost_val.len();
-                cost_val.push_str(" | sub: ");
-                if write_usd(&mut cost_val, &input.cost_subagent).is_none() {
-                    cost_val.truncate(before_len);
+                let before_len = scratch.len();
+                scratch.push_str(" | sub: ");
+                if write_usd(&mut scratch, &input.cost_subagent).is_none() {
+                    scratch.truncate(before_len);
                 }
             }
             let cost_color = if dollars >= 5 {
@@ -549,7 +564,9 @@ pub fn render_line_with_filter(
             } else {
                 "76"
             };
-            append_badge(&mut badge_bufs[badge_count], icons.cost, &cost_val, cost_color, classic);
+            let start = badge_arena.len();
+            append_badge(&mut badge_arena, icons.cost, &scratch, cost_color, classic);
+            badge_ranges[badge_count] = (start, badge_arena.len());
             badge_count += 1;
         }
     }
@@ -565,34 +582,42 @@ pub fn render_line_with_filter(
             } else {
                 "76"
             };
-            let mut val_str = String::with_capacity(24);
-            let _ = write!(val_str, "RAM:{mem_pct}% | ld:{load_1m}");
-            append_badge(&mut badge_bufs[badge_count], icons.sys, &val_str, sys_color, classic);
+            scratch.clear();
+            let _ = write!(scratch, "RAM:{mem_pct}% | ld:{load_1m}");
+            let start = badge_arena.len();
+            append_badge(&mut badge_arena, icons.sys, &scratch, sys_color, classic);
+            badge_ranges[badge_count] = (start, badge_arena.len());
             badge_count += 1;
         }
     }
 
     // 2.4 Artifacts
     if filter.show_artifacts {
-        let mut art_str = String::with_capacity(8);
-        let _ = write!(art_str, "{}", input.artifact_count);
-        append_badge(&mut badge_bufs[badge_count], icons.artifacts, &art_str, "75", classic);
+        scratch.clear();
+        let _ = write!(scratch, "{}", input.artifact_count);
+        let start = badge_arena.len();
+        append_badge(&mut badge_arena, icons.artifacts, &scratch, "75", classic);
+        badge_ranges[badge_count] = (start, badge_arena.len());
         badge_count += 1;
     }
 
     // 2.5 Subagents
     if filter.show_subagents && input.subagent_count > 0 {
-        let mut sub_str = String::with_capacity(8);
-        let _ = write!(sub_str, "{}", input.subagent_count);
-        append_badge(&mut badge_bufs[badge_count], icons.subagents, &sub_str, "37", classic);
+        scratch.clear();
+        let _ = write!(scratch, "{}", input.subagent_count);
+        let start = badge_arena.len();
+        append_badge(&mut badge_arena, icons.subagents, &scratch, "37", classic);
+        badge_ranges[badge_count] = (start, badge_arena.len());
         badge_count += 1;
     }
 
     // 2.6 Tasks
     if filter.show_tasks {
-        let mut task_str = String::with_capacity(8);
-        let _ = write!(task_str, "{}", input.task_count);
-        append_badge(&mut badge_bufs[badge_count], icons.tasks, &task_str, "135", classic);
+        scratch.clear();
+        let _ = write!(scratch, "{}", input.task_count);
+        let start = badge_arena.len();
+        append_badge(&mut badge_arena, icons.tasks, &scratch, "135", classic);
+        badge_ranges[badge_count] = (start, badge_arena.len());
         badge_count += 1;
     }
 
@@ -607,7 +632,9 @@ pub fn render_line_with_filter(
         } else {
             (icons.sandbox_off, "host", "244")
         };
-        append_badge(&mut badge_bufs[badge_count], sb_label, sb_val, sb_color, classic);
+        let start = badge_arena.len();
+        append_badge(&mut badge_arena, sb_label, sb_val, sb_color, classic);
+        badge_ranges[badge_count] = (start, badge_arena.len());
         badge_count += 1;
     }
 
@@ -626,8 +653,9 @@ pub fn render_line_with_filter(
                 quota.weekly_reset
             };
 
+            let start_5h = badge_arena.len();
             append_quota_bar(
-                &mut badge_bufs[badge_count],
+                &mut badge_arena,
                 quota.five_hour_pct,
                 "5H",
                 quota_bar_len,
@@ -636,10 +664,12 @@ pub fn render_line_with_filter(
                 classic,
                 icons.reset,
             );
+            badge_ranges[badge_count] = (start_5h, badge_arena.len());
             badge_count += 1;
 
+            let start_7d = badge_arena.len();
             append_quota_bar(
-                &mut badge_bufs[badge_count],
+                &mut badge_arena,
                 quota.weekly_pct,
                 "7D",
                 quota_bar_len,
@@ -648,6 +678,7 @@ pub fn render_line_with_filter(
                 classic,
                 icons.reset,
             );
+            badge_ranges[badge_count] = (start_7d, badge_arena.len());
             badge_count += 1;
         }
     }
@@ -656,16 +687,20 @@ pub fn render_line_with_filter(
     if filter.show_power {
         if let Some(power) = get_power_info() {
             if power.is_ac {
-                append_badge(&mut badge_bufs[badge_count], icons.ac, "AC", "76", classic);
+                let start = badge_arena.len();
+                append_badge(&mut badge_arena, icons.ac, "AC", "76", classic);
+                badge_ranges[badge_count] = (start, badge_arena.len());
                 badge_count += 1;
             } else {
-                let mut bat_val = String::with_capacity(8);
+                scratch.clear();
                 if let Some(p) = power.battery_pct {
-                    let _ = write!(bat_val, "{p}%");
+                    let _ = write!(scratch, "{p}%");
                 } else {
-                    bat_val.push_str("BAT");
+                    scratch.push_str("BAT");
                 }
-                append_badge(&mut badge_bufs[badge_count], icons.bat, &bat_val, "214", classic);
+                let start = badge_arena.len();
+                append_badge(&mut badge_arena, icons.bat, &scratch, "214", classic);
+                badge_ranges[badge_count] = (start, badge_arena.len());
                 badge_count += 1;
             }
         }
@@ -688,7 +723,8 @@ pub fn render_line_with_filter(
     let mut curr_vis = 0;
 
     for i in 0..badge_count {
-        let b_vis = visible_len(&badge_bufs[i]);
+        let (s, e) = badge_ranges[i];
+        let b_vis = visible_len(&badge_arena[s..e]);
         if b_vis == 0 {
             continue;
         }
@@ -723,7 +759,8 @@ pub fn render_line_with_filter(
                 if j > 0 {
                     out.push_str("  ");
                 }
-                out.push_str(&badge_bufs[start + j]);
+                let (s, e) = badge_ranges[start + j];
+                out.push_str(&badge_arena[s..e]);
             }
             out.push('\n');
         } else {
@@ -750,7 +787,8 @@ pub fn render_line_with_filter(
                 if j > 0 {
                     out.push_str("  ");
                 }
-                out.push_str(&badge_bufs[start + j]);
+                let (s, e) = badge_ranges[start + j];
+                out.push_str(&badge_arena[s..e]);
             }
             out.push('\n');
         }
